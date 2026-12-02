@@ -105,8 +105,14 @@ jobs:
 
       - name: Build extension and run tests
         run: |
+          # python/Cargo.lock pins the core crate to DataFusion 55.3 to match
+          # datafusion-python; refuse a build that would pull in DataFusion 56.
+          if cargo tree --locked -e normal | grep -E 'datafusion[a-z-]* v56'; then
+            echo "python/ must build against DataFusion 55 only" >&2
+            exit 1
+          fi
           uv pip install --system maturin pytest
-          maturin build --out dist
+          maturin build --locked --out dist
           uv pip install --system dist/*.whl
           python -c "import datafusion; print('datafusion-python', datafusion.__version__)"
           pytest -v
