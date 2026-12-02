@@ -17,6 +17,7 @@
 
 [package]
 name = "datafusion-extra-functions-python"
+# Keep equal to the root version; on a bump run `cargo update -p datafusion-extra-functions` here to refresh Cargo.lock.
 version = "0.5.5"
 edition = "2024"
 description = "PyCapsule FFI bindings exposing datafusion-extra-functions to datafusion-python"

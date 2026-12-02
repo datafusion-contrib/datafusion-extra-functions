@@ -770,4 +770,97 @@ mod tests {
             Ok(ctx)
         }
     }
+
+    /// Keys with nested nulls must order like an Arrow sort with nulls first,
+    /// which is what the `last_value ... ORDER BY` rewrite uses.
+    #[cfg(test)]
+    mod nested_keys {
+
+        use super::*;
+
+        const NULL_FIRST: &str = "('null', NULL), ('one', 1), ('two', 2)";
+        const NULL_LAST: &str = "('two', 2), ('one', 1), ('null', NULL)";
+        const NULL_MIDDLE: &str = "('one', 1), ('null', NULL), ('two', 2)";
+
+        fn ctx() -> error::Result<prelude::SessionContext> {
+            let ctx = prelude::SessionContext::new();
+            ctx.register_udaf(MaxByFunction::default().into());
+            ctx.register_udaf(MinByFunction::default().into());
+            Ok(ctx)
+        }
+
+        async fn run(function: &str, key: &str, rows: &str) -> error::Result<String> {
+            let query = format!("SELECT {function}(v, {key}) FROM (VALUES {rows}) AS t(v, k)");
+            let batches = ctx()?.sql(&query).await?.collect().await?;
+            Ok(batches[0].column(0).as_string::<i32>().value(0).to_string())
+        }
+
+        async fn assert_picks(function: &str, key: &str, expected: &str) -> error::Result<()> {
+            for rows in [NULL_FIRST, NULL_LAST, NULL_MIDDLE] {
+                let result = run(function, key, rows).await?;
+                assert_eq!(result, expected, "{function} over {key} with rows {rows}");
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_min_by_struct_key_with_null_field() -> error::Result<()> {
+            assert_picks("min_by", "named_struct('a', k)", "one").await
+        }
+
+        #[tokio::test]
+        async fn test_max_by_struct_key_with_null_field() -> error::Result<()> {
+            assert_picks("max_by", "named_struct('a', k)", "two").await
+        }
+
+        #[tokio::test]
+        async fn test_min_by_list_key_with_null_element() -> error::Result<()> {
+            assert_picks("min_by", "make_array(k)", "one").await
+        }
+
+        #[tokio::test]
+        async fn test_max_by_list_key_with_null_element() -> error::Result<()> {
+            assert_picks("max_by", "make_array(k)", "two").await
+        }
+
+        #[tokio::test]
+        async fn test_by_struct_key_matches_last_value_rewrite() -> error::Result<()> {
+            let key = "named_struct('a', k)";
+            for (function, direction) in [("max_by", "ASC"), ("min_by", "DESC")] {
+                let query = format!(
+                    "SELECT last_value(v ORDER BY {key} {direction} NULLS FIRST) \
+                     FROM (VALUES {NULL_FIRST}) AS t(v, k)"
+                );
+                let batches = ctx()?.sql(&query).await?.collect().await?;
+                let expected = batches[0].column(0).as_string::<i32>().value(0).to_string();
+                assert_eq!(
+                    run(function, key, NULL_FIRST).await?,
+                    expected,
+                    "{function}"
+                );
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_by_struct_key_keeps_first_row_on_ties() -> error::Result<()> {
+            let rows = "('first', 1), ('second', 1)";
+            for function in ["min_by", "max_by"] {
+                let result = run(function, "named_struct('a', k)", rows).await?;
+                assert_eq!(result, "first", "{function} should keep the first tie");
+            }
+            Ok(())
+        }
+
+        #[tokio::test]
+        async fn test_by_float_key_orders_nan_last() -> error::Result<()> {
+            let rows = "('nan', CAST('NaN' AS DOUBLE)), ('one', 1.0), ('two', 2.0)";
+            assert_eq!(run("max_by", "k", rows).await?, "nan");
+            assert_eq!(run("min_by", "k", rows).await?, "one");
+            let key = "named_struct('a', k)";
+            assert_eq!(run("max_by", key, rows).await?, "nan");
+            assert_eq!(run("min_by", key, rows).await?, "one");
+            Ok(())
+        }
+    }
 }

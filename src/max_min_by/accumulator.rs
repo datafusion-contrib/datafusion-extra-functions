@@ -17,9 +17,10 @@
 
 use datafusion::arrow::array::{
     Array, ArrayRef, ArrowNativeTypeOp, ArrowPrimitiveType, AsArray, BooleanArray,
-    GenericStringArray, PrimitiveArray, StringViewArray, make_array,
+    GenericStringArray, PrimitiveArray, StringViewArray, make_array, make_comparator,
 };
 use datafusion::arrow::buffer::NullBuffer;
+use datafusion::arrow::compute::SortOptions;
 use datafusion::arrow::datatypes::{
     DataType, Date32Type, Date64Type, Decimal32Type, Decimal64Type, Decimal128Type, Decimal256Type,
     Float16Type, Float32Type, Float64Type, Int8Type, Int16Type, Int32Type, Int64Type,
@@ -49,6 +50,17 @@ impl Direction {
             Self::Min => candidate < current,
         }
     }
+
+    /// The sort whose last row `max_by`/`min_by` returns, as in the
+    /// `last_value(.. ORDER BY key ..)` rewrite. Nulls sort first at every
+    /// nesting level, so a struct or list key with a null field ranks below
+    /// the same key with a value.
+    fn sort_options(self) -> SortOptions {
+        SortOptions {
+            descending: matches!(self, Self::Min),
+            nulls_first: true,
+        }
+    }
 }
 
 /// Scalar fallback for ungrouped aggregation and key types without a grouped
@@ -74,22 +86,49 @@ impl ByAccumulator {
     }
 }
 
+impl ByAccumulator {
+    /// First non-null row of `keys` that sorts last; ties keep the earlier row.
+    fn best_row(&self, keys: &ArrayRef) -> error::Result<Option<usize>> {
+        let cmp = make_comparator(keys.as_ref(), keys.as_ref(), self.direction.sort_options())?;
+        let mut best: Option<usize> = None;
+        for row in (0..keys.len()).filter(|&row| keys.is_valid(row)) {
+            if best.is_none_or(|best| cmp(row, best).is_gt()) {
+                best = Some(row);
+            }
+        }
+        Ok(best)
+    }
+
+    /// Whether `keys[row]` sorts after the stored key; ties keep the stored one.
+    fn beats_stored(&self, keys: &ArrayRef, row: usize) -> error::Result<bool> {
+        if self.key.is_null() {
+            return Ok(true);
+        }
+        let stored = self.key.to_array()?;
+        let cmp = make_comparator(
+            keys.as_ref(),
+            stored.as_ref(),
+            self.direction.sort_options(),
+        )?;
+        Ok(cmp(row, 0).is_gt())
+    }
+
+    fn store(&mut self, values: &ArrayRef, keys: &ArrayRef, row: usize) -> error::Result<()> {
+        self.value = ScalarValue::try_from_array(values, row)?;
+        self.value.compact();
+        self.key = ScalarValue::try_from_array(keys, row)?;
+        self.key.compact();
+        Ok(())
+    }
+}
+
 impl Accumulator for ByAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> error::Result<()> {
-        let value_array = &values[0];
-        let key_array = &values[1];
-
-        for row_idx in 0..key_array.len() {
-            if key_array.is_null(row_idx) {
-                continue;
-            }
-            let candidate_key = ScalarValue::try_from_array(key_array, row_idx)?;
-            if self.key.is_null() || self.direction.prefers(&candidate_key, &self.key) {
-                self.value = ScalarValue::try_from_array(value_array, row_idx)?;
-                self.value.compact();
-                self.key = candidate_key;
-                self.key.compact();
-            }
+        let Some(row) = self.best_row(&values[1])? else {
+            return Ok(());
+        };
+        if self.beats_stored(&values[1], row)? {
+            self.store(&values[0], &values[1], row)?;
         }
         Ok(())
     }

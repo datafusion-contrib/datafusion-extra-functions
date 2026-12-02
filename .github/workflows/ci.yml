@@ -103,11 +103,24 @@ jobs:
           enable-cache: true
           cache-dependency-glob: python/pyproject.toml
 
+      - name: Check Python crate version matches the root
+        run: |
+          root=$(cargo metadata --no-deps --format-version 1 --manifest-path ../Cargo.toml | jq -r '.packages[0].version')
+          py=$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')
+          if [ "$root" != "$py" ]; then
+            echo "python/Cargo.toml version $py differs from root $root" >&2
+            exit 1
+          fi
+
       - name: Build extension and run tests
         run: |
+          set -eo pipefail
           # python/Cargo.lock pins the core crate to DataFusion 55.3 to match
           # datafusion-python; refuse a build that would pull in DataFusion 56.
-          if cargo tree --locked -e normal | grep -E 'datafusion[a-z-]* v56'; then
+          # Capture first so a cargo tree failure fails the step instead of
+          # reading as "no DataFusion 56 found".
+          tree=$(cargo tree --locked -e normal)
+          if grep -E 'datafusion[a-z-]* v56' <<< "$tree"; then
             echo "python/ must build against DataFusion 55 only" >&2
             exit 1
           fi

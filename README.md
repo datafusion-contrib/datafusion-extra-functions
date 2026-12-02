@@ -5,7 +5,7 @@
 
 Extra aggregate functions for [Apache DataFusion](https://datafusion.apache.org/). This is not an official Apache Software Foundation release.
 
-Version `0.5.5` supports DataFusion `55.0` and Rust edition 2024.
+Version `0.5.5` supports DataFusion `>=55.3, <57` (tested on 56) and Rust edition 2024. The Python package targets DataFusion 55.
 
 ## Installation
 
