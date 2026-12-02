@@ -107,8 +107,12 @@ jobs:
         run: |
           uv pip install --system maturin pytest
           maturin build --out dist
-          uv pip install --system --no-deps dist/*.whl
-          pytest
+          uv pip install --system dist/*.whl
+          python -c "import datafusion; print('datafusion-python', datafusion.__version__)"
+          pytest -v
+        env:
+          # Fail instead of skip when datafusion-python is missing or mismatched.
+          DATAFUSION_PYTHON_REQUIRED: "1"
 
   check:
     if: always()

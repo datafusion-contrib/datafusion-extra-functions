@@ -35,6 +35,12 @@ repos:
     types: [rust]
     language: system
     pass_filenames: false
+  - id: format-python
+    name: Format (python crate)
+    entry: cargo fmt --manifest-path python/Cargo.toml
+    types: [rust]
+    language: system
+    pass_filenames: false
   - id: clippy
     name: Clippy
     entry: cargo clippy -p datafusion-extra-functions --all-targets --all-features -- -D warnings

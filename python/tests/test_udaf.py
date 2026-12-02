@@ -15,20 +15,47 @@
 # specific language governing permissions and limitations
 # under the License.
 
+import os
+from importlib.metadata import requires
+
 import datafusion_extra_functions as extra
 import pytest
+from packaging.requirements import Requirement
 
-datafusion = pytest.importorskip("datafusion")
+# CI sets this so a missing or mismatched datafusion-python fails the job
+# instead of silently skipping every test.
+_REQUIRED = os.environ.get("DATAFUSION_PYTHON_REQUIRED") == "1"
+
+
+def _unavailable(reason: str) -> None:
+    if _REQUIRED:
+        pytest.fail(reason, pytrace=False)
+    pytest.skip(reason, allow_module_level=True)
+
+
+def _declared_datafusion_requirement() -> Requirement:
+    for line in requires("datafusion-extra-functions") or []:
+        requirement = Requirement(line)
+        if requirement.name == "datafusion":
+            return requirement
+    raise LookupError("datafusion-extra-functions declares no datafusion requirement")
+
+
+try:
+    import datafusion
+except ImportError:
+    _unavailable("datafusion-python is not installed")
 
 from datafusion import SessionContext, col, udaf
 
-# Wheels are compiled against DataFusion 55; an older datafusion-python
-# major is an ABI mismatch and must not be exercised.
-_major = int(datafusion.__version__.split(".", 1)[0])
-if _major != 55:
-    pytest.skip(
-        f"datafusion-python {_major} cannot load DataFusion 55 FFI capsules",
-        allow_module_level=True,
+# The wheel is compiled against the DataFusion version its pyproject.toml
+# declares; any other datafusion-python is an FFI ABI mismatch and must not be
+# exercised.
+_requirement = _declared_datafusion_requirement()
+if not _requirement.specifier.contains(datafusion.__version__, prereleases=True):
+    _unavailable(
+        f"datafusion-python {datafusion.__version__} does not satisfy "
+        f"'{_requirement}' and cannot load this wheel's FFI capsules"
     )
 
 

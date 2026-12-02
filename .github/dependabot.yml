@@ -11,12 +11,20 @@ updates:
     schedule:
       interval: daily
 
+  # The Python extension must match the newest datafusion-python on PyPI, so
+  # DataFusion stays on its current major here until datafusion-python ships it.
   - package-ecosystem: cargo
     directory: /python
     schedule:
       interval: daily
+    ignore:
+      - dependency-name: "datafusion*"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: pip
     directory: /python
     schedule:
       interval: daily
+    ignore:
+      - dependency-name: "datafusion"
+        update-types: ["version-update:semver-major"]

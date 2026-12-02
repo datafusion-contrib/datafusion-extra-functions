@@ -17,12 +17,16 @@
 
 [package]
 name = "datafusion-extra-functions-python"
-version.workspace = true
-edition.workspace = true
+version = "0.5.5"
+edition = "2024"
 description = "PyCapsule FFI bindings exposing datafusion-extra-functions to datafusion-python"
-license.workspace = true
+license = "Apache-2.0"
 publish = false
-repository.workspace = true
+repository = "https://github.com/datafusion-contrib/datafusion-extra-functions/"
+
+# Stand-alone crate: built against DataFusion 55.3 (the newest datafusion-python
+# on PyPI), independent of the core crate's dev dependencies.
+[workspace]
 
 [lib]
 name = "datafusion_extra_functions"
@@ -31,11 +35,15 @@ crate-type = [
 ]
 
 [dependencies]
-datafusion-expr = "=56.0.0"
+datafusion = { version = "=55.3.0", default-features = false }
+datafusion-expr = "=55.3.0"
 datafusion-extra-functions = { path = ".." }
-datafusion-ffi = { version = "=56.0.0", default-features = false }
+datafusion-ffi = { version = "=55.3.0", default-features = false }
 pyo3 = { version = "0.30", features = [
     "abi3",
     "abi3-py310",
     "extension-module",
 ] }
+
+[profile.release]
+strip = true
