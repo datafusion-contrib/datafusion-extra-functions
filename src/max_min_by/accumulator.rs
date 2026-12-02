@@ -34,24 +34,47 @@ use std::marker::PhantomData;
 use std::mem::{size_of, size_of_val};
 use std::sync::Arc;
 
+/// Which extreme of the key column selects the returned value.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum Direction {
+    Max,
+    Min,
+}
+
+impl Direction {
+    /// Whether `candidate` beats `current`; ties never replace.
+    fn prefers<T: PartialOrd + ?Sized>(self, candidate: &T, current: &T) -> bool {
+        match self {
+            Self::Max => candidate > current,
+            Self::Min => candidate < current,
+        }
+    }
+}
+
 /// Scalar fallback for ungrouped aggregation and key types without a grouped
 /// specialization.
 #[derive(Debug)]
-pub(super) struct MaxByAccumulator {
+pub(super) struct ByAccumulator {
+    direction: Direction,
     value: ScalarValue,
     key: ScalarValue,
 }
 
-impl MaxByAccumulator {
-    pub(super) fn try_new(value_type: &DataType, key_type: &DataType) -> error::Result<Self> {
+impl ByAccumulator {
+    pub(super) fn try_new(
+        direction: Direction,
+        value_type: &DataType,
+        key_type: &DataType,
+    ) -> error::Result<Self> {
         Ok(Self {
+            direction,
             value: ScalarValue::try_from(value_type)?,
             key: ScalarValue::try_from(key_type)?,
         })
     }
 }
 
-impl Accumulator for MaxByAccumulator {
+impl Accumulator for ByAccumulator {
     fn update_batch(&mut self, values: &[ArrayRef]) -> error::Result<()> {
         let value_array = &values[0];
         let key_array = &values[1];
@@ -61,7 +84,7 @@ impl Accumulator for MaxByAccumulator {
                 continue;
             }
             let candidate_key = ScalarValue::try_from_array(key_array, row_idx)?;
-            if candidate_key > self.key {
+            if self.key.is_null() || self.direction.prefers(&candidate_key, &self.key) {
                 self.value = ScalarValue::try_from_array(value_array, row_idx)?;
                 self.value.compact();
                 self.key = candidate_key;
@@ -90,22 +113,27 @@ impl Accumulator for MaxByAccumulator {
     }
 }
 
-/// Comparison hook so a later `min_by` native path can reuse this accumulator
-/// with the opposite predicate.
+/// Key storage and comparison hooks shared by `max_by` and `min_by`.
 trait OrderByKey: Send + Sync + 'static {
     type Storage: Default + Send + Sync + 'static;
     type Keys<'a>;
 
     fn keys(array: &dyn Array) -> Self::Keys<'_>;
     fn is_null(keys: &Self::Keys<'_>, row_idx: usize) -> bool;
-    fn should_replace(current: &Self::Storage, keys: &Self::Keys<'_>, row_idx: usize) -> bool;
+    fn should_replace(
+        direction: Direction,
+        current: &Self::Storage,
+        keys: &Self::Keys<'_>,
+        row_idx: usize,
+    ) -> bool;
     fn update(current: &mut Self::Storage, keys: &Self::Keys<'_>, row_idx: usize);
     fn into_array(values: Vec<Self::Storage>, is_set: Vec<bool>, data_type: &DataType) -> ArrayRef;
     fn storage_size() -> usize;
     fn heap_size(value: &Self::Storage) -> usize;
 }
 
-struct MaxByGroupsAccumulator<K: OrderByKey> {
+struct ByGroupsAccumulator<K: OrderByKey> {
+    direction: Direction,
     keys: Vec<K::Storage>,
     values: Vec<ScalarValue>,
     is_set: Vec<bool>,
@@ -116,9 +144,10 @@ struct MaxByGroupsAccumulator<K: OrderByKey> {
     _key: PhantomData<K>,
 }
 
-impl<K: OrderByKey> MaxByGroupsAccumulator<K> {
-    fn new(value_type: DataType, key_type: DataType) -> Self {
+impl<K: OrderByKey> ByGroupsAccumulator<K> {
+    fn new(direction: Direction, value_type: DataType, key_type: DataType) -> Self {
         Self {
+            direction,
             keys: vec![],
             values: vec![],
             is_set: vec![],
@@ -177,7 +206,7 @@ impl<K: OrderByKey> MaxByGroupsAccumulator<K> {
             }
 
             if !self.is_set[group_idx]
-                || K::should_replace(&self.keys[group_idx], &key_array, row_idx)
+                || K::should_replace(self.direction, &self.keys[group_idx], &key_array, row_idx)
             {
                 self.key_heap_size -= K::heap_size(&self.keys[group_idx]);
                 K::update(&mut self.keys[group_idx], &key_array, row_idx);
@@ -206,7 +235,7 @@ impl<K: OrderByKey> MaxByGroupsAccumulator<K> {
     }
 }
 
-impl<K: OrderByKey> GroupsAccumulator for MaxByGroupsAccumulator<K> {
+impl<K: OrderByKey> GroupsAccumulator for ByGroupsAccumulator<K> {
     fn update_batch(
         &mut self,
         values: &[ArrayRef],
@@ -282,8 +311,17 @@ where
         keys.is_null(row_idx)
     }
 
-    fn should_replace(current: &Self::Storage, keys: &Self::Keys<'_>, row_idx: usize) -> bool {
-        keys.value(row_idx).is_gt(*current)
+    fn should_replace(
+        direction: Direction,
+        current: &Self::Storage,
+        keys: &Self::Keys<'_>,
+        row_idx: usize,
+    ) -> bool {
+        let candidate = keys.value(row_idx);
+        match direction {
+            Direction::Max => candidate.is_gt(*current),
+            Direction::Min => candidate.is_lt(*current),
+        }
     }
 
     fn update(current: &mut Self::Storage, keys: &Self::Keys<'_>, row_idx: usize) {
@@ -354,8 +392,13 @@ impl OrderByKey for BytesKey {
         keys.is_null(row_idx)
     }
 
-    fn should_replace(current: &Self::Storage, keys: &Self::Keys<'_>, row_idx: usize) -> bool {
-        keys.value(row_idx) > current.as_str()
+    fn should_replace(
+        direction: Direction,
+        current: &Self::Storage,
+        keys: &Self::Keys<'_>,
+        row_idx: usize,
+    ) -> bool {
+        direction.prefers(keys.value(row_idx), current.as_str())
     }
 
     fn update(current: &mut Self::Storage, keys: &Self::Keys<'_>, row_idx: usize) {
@@ -401,23 +444,31 @@ fn apply_filter_as_nulls(
     ))
 }
 
-fn primitive<T>(value_type: DataType, key_type: DataType) -> Box<dyn GroupsAccumulator>
+fn primitive<T>(
+    direction: Direction,
+    value_type: DataType,
+    key_type: DataType,
+) -> Box<dyn GroupsAccumulator>
 where
     T: ArrowPrimitiveType + Send + Sync,
     T::Native: ArrowNativeTypeOp,
 {
-    Box::new(MaxByGroupsAccumulator::<PrimitiveKey<T>>::new(
-        value_type, key_type,
+    Box::new(ByGroupsAccumulator::<PrimitiveKey<T>>::new(
+        direction, value_type, key_type,
     ))
 }
 
-fn bytes(value_type: DataType, key_type: DataType) -> Box<dyn GroupsAccumulator> {
-    Box::new(MaxByGroupsAccumulator::<BytesKey>::new(
-        value_type, key_type,
+fn bytes(
+    direction: Direction,
+    value_type: DataType,
+    key_type: DataType,
+) -> Box<dyn GroupsAccumulator> {
+    Box::new(ByGroupsAccumulator::<BytesKey>::new(
+        direction, value_type, key_type,
     ))
 }
 
-type GroupsAccumulatorCtor = fn(DataType, DataType) -> Box<dyn GroupsAccumulator>;
+type GroupsAccumulatorCtor = fn(Direction, DataType, DataType) -> Box<dyn GroupsAccumulator>;
 
 fn groups_key_ctor(key_type: &DataType) -> Option<GroupsAccumulatorCtor> {
     use DataType::*;
@@ -459,10 +510,12 @@ pub(super) fn supports_groups_key(key_type: &DataType) -> bool {
 
 /// Returns a grouped accumulator when the key type has a native specialization.
 pub(super) fn try_groups_accumulator(
+    direction: Direction,
     value_type: &DataType,
     key_type: &DataType,
 ) -> Option<Box<dyn GroupsAccumulator>> {
     Some(groups_key_ctor(key_type)?(
+        direction,
         value_type.clone(),
         key_type.clone(),
     ))
