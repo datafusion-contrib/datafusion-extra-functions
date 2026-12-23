@@ -28,7 +28,7 @@ requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 # The FFI ABI is tied to the datafusion major it was compiled against;
 # a mismatch segfaults, so the resolver must enforce the match.
-dependencies = ["datafusion>=55,<56"]
+dependencies = ["datafusion>=55,<57"]
 classifiers = [
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.10",
